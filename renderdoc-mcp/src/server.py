@@ -1,5 +1,5 @@
 """
-RenderDoc MCP Server — 39 tools, communicates via file IPC with RenderDoc extension.
+RenderDoc MCP Server — 41 tools, communicates via file IPC with RenderDoc extension.
 
 Architecture:
   [WorkBuddy/AI] <-stdio-> [This MCP Server] <-file IPC-> [RenderDoc extension]
@@ -352,6 +352,30 @@ def get_pipeline_state(event_id: int) -> str:
         event_id: The event ID to inspect.
     """
     return _call("get_pipeline_state", {"event_id": event_id})
+
+
+@mcp.tool()
+def get_drawcall_overlay(event_id: int) -> str:
+    """Get the Event Browser pipeline overlay for a draw call.
+
+    Returns action type/flags, topology, viewport, scissor, depth test,
+    stencil test, rasterizer (cull/fill/front-face), blend state, render
+    targets and depth target.
+
+    Args:
+        event_id: The event ID of the draw call.
+    """
+    return _call("get_drawcall_overlay", {"event_id": event_id}, timeout=60.0)
+
+
+@mcp.tool()
+def get_texture_overlay() -> str:
+    """Read the current qrenderdoc Texture Viewer overlay state.
+
+    The "Highlight DrawCall" button corresponds to overlay == "Drawcall".
+    Requires the Texture Viewer window to be open in qrenderdoc.
+    """
+    return _call("get_texture_overlay")
 
 
 # ==================== 5. SHADER ====================

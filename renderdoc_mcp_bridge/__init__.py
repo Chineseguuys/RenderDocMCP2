@@ -203,6 +203,19 @@ def _encoding_name(enc):
     return str(enc)
 
 
+def _enum_name(value, enum_type):
+    """Return a readable enum member name (RenderDoc's str(enum) is numeric)."""
+    for name in dir(enum_type):
+        if name.startswith("_"):
+            continue
+        try:
+            if getattr(enum_type, name) == value:
+                return name
+        except Exception:
+            pass
+    return str(value)
+
+
 def _supported_encodings(ctrl):
     result = []
     try:
@@ -329,6 +342,36 @@ def _flatten_actions(actions, depth=0):
         if a.children:
             result.extend(_flatten_actions(a.children, depth + 1))
     return result
+
+
+def _action_type(flags):
+    """Human-readable action type from ActionFlags."""
+    f = int(flags)
+    if f & int(rd.ActionFlags.Drawcall):
+        return "Drawcall"
+    if f & int(rd.ActionFlags.MeshDispatch):
+        return "MeshDispatch"
+    if f & int(rd.ActionFlags.DispatchRay):
+        return "DispatchRay"
+    if f & int(rd.ActionFlags.Dispatch):
+        return "Dispatch"
+    if f & int(rd.ActionFlags.Clear):
+        return "Clear"
+    if f & int(rd.ActionFlags.Present):
+        return "Present"
+    if f & int(rd.ActionFlags.Copy):
+        return "Copy"
+    if f & int(rd.ActionFlags.Resolve):
+        return "Resolve"
+    if f & int(rd.ActionFlags.GenMips):
+        return "GenMips"
+    if f & int(rd.ActionFlags.PushMarker):
+        return "PushMarker"
+    if f & int(rd.ActionFlags.PopMarker):
+        return "PopMarker"
+    if f & int(rd.ActionFlags.SetMarker):
+        return "SetMarker"
+    return "Other"
 
 
 def _action_counts(actions):
@@ -520,6 +563,166 @@ def _get_pipeline_state(params):
         return result
 
     return _replay(_do)
+
+
+def _stencil_face_dict(face):
+    return {
+        "fail": _enum_name(face.failOperation, rd.StencilOperation),
+        "depthFail": _enum_name(face.depthFailOperation, rd.StencilOperation),
+        "pass": _enum_name(face.passOperation, rd.StencilOperation),
+        "function": _enum_name(face.function, rd.CompareFunction),
+        "reference": int(face.reference),
+        "compareMask": int(face.compareMask),
+        "writeMask": int(face.writeMask),
+    }
+
+
+def _blend_equation_dict(eq):
+    return {
+        "source": _enum_name(eq.source, rd.BlendMultiplier),
+        "destination": _enum_name(eq.destination, rd.BlendMultiplier),
+        "operation": _enum_name(eq.operation, rd.BlendOperation),
+    }
+
+
+def _get_drawcall_overlay(params):
+    """Return the pipeline-state overlay information for a draw call."""
+    event_id = params.get("event_id")
+    if event_id is None:
+        raise ValueError("event_id required")
+
+    def _do(ctrl):
+        ctrl.SetFrameEvent(int(event_id), True)
+        ps = ctrl.GetPipelineState()
+
+        actions = _flatten_actions(ctrl.GetRootActions())
+        action = next((a for a in actions if a.get("eventId") == int(event_id)), None)
+
+        result = {
+            "eventId": int(event_id),
+            "action": action,
+            "actionType": _action_type(action["flags"]) if action else None,
+        }
+
+        try:
+            result["renderTargets"] = [
+                str(int(d.resource)) for d in ps.GetOutputTargets() if int(d.resource) != 0
+            ]
+        except Exception as e:
+            result["renderTargetsError"] = str(e)
+
+        try:
+            depth = ps.GetDepthTarget()
+            result["depthTarget"] = (
+                str(int(depth.resource)) if depth and int(depth.resource) != 0 else None
+            )
+        except Exception as e:
+            result["depthTargetError"] = str(e)
+
+        try:
+            result["topology"] = _enum_name(ps.GetPrimitiveTopology(), rd.Topology)
+        except Exception as e:
+            result["topologyError"] = str(e)
+
+        try:
+            vp = ps.GetViewport(0)
+            result["viewport"] = {
+                "x": vp.x, "y": vp.y, "w": vp.width, "h": vp.height,
+                "minDepth": vp.minDepth, "maxDepth": vp.maxDepth,
+                "enabled": bool(vp.enabled),
+            }
+        except Exception as e:
+            result["viewportError"] = str(e)
+
+        try:
+            sc = ps.GetScissor(0)
+            result["scissor"] = {
+                "x": sc.x, "y": sc.y, "w": sc.width, "h": sc.height,
+                "enabled": bool(sc.enabled),
+            }
+        except Exception as e:
+            result["scissorError"] = str(e)
+
+        try:
+            dt = ps.GetDepthTestState()
+            result["depthTest"] = {
+                "enabled": bool(dt.depthEnable),
+                "function": _enum_name(dt.depthFunction, rd.CompareFunction),
+                "writes": bool(dt.depthWrites),
+                "boundsEnabled": bool(dt.depthBounds),
+                "minBounds": dt.minDepthBounds,
+                "maxBounds": dt.maxDepthBounds,
+            }
+        except Exception as e:
+            result["depthTestError"] = str(e)
+
+        try:
+            stencil = {"enabled": bool(ps.IsStencilTestEnabled())}
+            try:
+                front, back = ps.GetStencilFaces()
+                stencil["front"] = _stencil_face_dict(front)
+                stencil["back"] = _stencil_face_dict(back)
+            except Exception as e:
+                stencil["facesError"] = str(e)
+            result["stencilTest"] = stencil
+        except Exception as e:
+            result["stencilTestError"] = str(e)
+
+        try:
+            rs = ps.GetRasterState()
+            result["rasterizer"] = {
+                "fillMode": _enum_name(rs.fillMode, rd.FillMode),
+                "cullMode": _enum_name(rs.cullMode, rd.CullMode),
+                "frontCCW": bool(rs.frontCCW),
+            }
+        except Exception as e:
+            result["rasterizerError"] = str(e)
+
+        try:
+            blends = []
+            for i, b in enumerate(ps.GetColorBlends()):
+                blends.append({
+                    "index": i,
+                    "enabled": bool(b.enabled),
+                    "color": _blend_equation_dict(b.colorBlend),
+                    "alpha": _blend_equation_dict(b.alphaBlend),
+                    "logicOpEnabled": bool(b.logicOperationEnabled),
+                    "logicOp": _enum_name(b.logicOperation, rd.LogicOperation),
+                    "writeMask": int(b.writeMask),
+                })
+            result["blend"] = {
+                "independent": bool(ps.IsIndependentBlendingEnabled()),
+                "factor": [float(x) for x in ps.GetBlendFactor()],
+                "targets": blends,
+            }
+        except Exception as e:
+            result["blendError"] = str(e)
+
+        return result
+
+    return _replay(_do)
+
+
+def _get_texture_overlay(params):
+    """Read the current qrenderdoc Texture Viewer overlay state.
+
+    The 'Highlight DrawCall' button corresponds to DebugOverlay.Drawcall.
+    """
+    try:
+        if not _ctx.HasTextureViewer():
+            return {"available": False, "reason": "Texture viewer is not open"}
+        viewer = _ctx.GetTextureViewer()
+        if viewer is None:
+            return {"available": False, "reason": "Texture viewer is not open"}
+        overlay = viewer.GetTextureOverlay()
+        name = _enum_name(overlay, rd.DebugOverlay)
+        return {
+            "available": True,
+            "overlay": name,
+            "drawcallHighlighted": (name == "Drawcall"),
+        }
+    except Exception as e:
+        return {"available": False, "error": str(e)}
 
 
 def _get_shader_info(params):
@@ -3760,6 +3963,8 @@ METHODS = {
     "get_draw_calls": _get_draw_calls,
     "get_draw_call_details": _get_draw_call_details,
     "get_pipeline_state": _get_pipeline_state,
+    "get_drawcall_overlay": _get_drawcall_overlay,
+    "get_texture_overlay": _get_texture_overlay,
     "get_shader_info": _get_shader_info,
     "get_textures": _get_textures,
     "get_buffers": _get_buffers,
