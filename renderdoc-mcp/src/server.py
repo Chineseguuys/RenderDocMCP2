@@ -1,5 +1,5 @@
 """
-RenderDoc MCP Server — 37 tools, communicates via file IPC with RenderDoc extension.
+RenderDoc MCP Server — 39 tools, communicates via file IPC with RenderDoc extension.
 
 Architecture:
   [WorkBuddy/AI] <-stdio-> [This MCP Server] <-file IPC-> [RenderDoc extension]
@@ -380,6 +380,46 @@ def reverse_shader(event_id: int, stage: str = "fragment") -> str:
         stage: Shader stage - "vertex", "fragment"/"pixel", "geometry", "compute", "hull"/"tess_ctrl", "domain"/"tess_eval".
     """
     return _call("reverse_shader", {"event_id": event_id, "stage": stage})
+
+
+@mcp.tool()
+def replace_shader(event_id: int, stage: str, source: str, entry_point: str = "main",
+                   encoding: str = "") -> str:
+    """Replace a shader with edited source and apply it to the replay for debugging.
+
+    This is the MCP equivalent of qrenderdoc's "Edit Shader": it builds the
+    edited shader with RenderDoc's BuildTargetShader and applies it via
+    ReplaceResource. The replacement is GLOBAL for that shader resource, so
+    every draw using the same shader is affected.
+
+    After replacing, call debug_pixel/debug_vertex at the same event to trace
+    the edited shader, or save_texture to inspect the new render output.
+
+    Args:
+        event_id: The event ID whose shader should be replaced.
+        stage: "vertex", "fragment"/"pixel", "geometry", "compute", "hull"/"tess_ctrl", "domain"/"tess_eval".
+        source: The complete edited shader source (e.g. "#version 320 es\\n...").
+        entry_point: Source entry point name (default "main").
+        encoding: Optional source encoding: "GLSL", "HLSL", "SPIRV", "DXBC", "DXIL", etc. Empty = infer from the shader.
+    """
+    return _call("replace_shader", {
+        "event_id": event_id,
+        "stage": stage,
+        "source": source,
+        "entry_point": entry_point,
+        "encoding": encoding,
+    }, timeout=120.0)
+
+
+@mcp.tool()
+def revert_shader(event_id: int, stage: str) -> str:
+    """Revert a shader replacement previously applied by replace_shader.
+
+    Args:
+        event_id: The event ID used for the replacement.
+        stage: The shader stage.
+    """
+    return _call("revert_shader", {"event_id": event_id, "stage": stage}, timeout=60.0)
 
 @mcp.tool()
 def get_bound_textures(event_id: int, stage: str = "fragment") -> str:

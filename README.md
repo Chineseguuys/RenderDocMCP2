@@ -40,7 +40,7 @@ RenderDoc MCP Server 是一个 **MCP（Model Context Protocol）服务器**，�
 ```
 ┌─────────────┐     stdio      ┌──────────────────┐    文件IPC     ┌──────────────────┐
 │  AI / IDE   │ ◄────────────► │  MCP Server      │ ◄────────────► │  RenderDoc 扩展  │
-│ (WorkBuddy) │                │  (Python 3.10+)  │                │  (Python 3.6)    │
+│ (WorkBuddy) │                │  (Python 3.10+)  │                │ (RenderDoc Py)   │
 │             │                │  server.py       │                │  __init__.py     │
 └─────────────┘                └──────────────────┘                └──────────────────┘
                                        │                                    │
@@ -50,11 +50,11 @@ RenderDoc MCP Server 是一个 **MCP（Model Context Protocol）服务器**，�
 
 **为什么需要三层？**
 
-因为 RenderDoc 内置的 Python 是 3.6 版本，而 MCP SDK 需要 Python 3.10+。两个 Python 版本无法直接互通，所以使用 **文件 IPC（进程间通信）** 来桥接：
+官方 Windows 包的 qrenderdoc 内置 Python 3.6；Linux 构建使用系统 Python（例如 3.12/3.14）。MCP SDK 需要 Python 3.10+，两个进程的 Python 版本不需要一致，因此使用 **文件 IPC（进程间通信）** 来桥接：
 
 - **MCP Server**：运行在系统 Python 3.10+ 上，负责与 AI 通信
-- **RenderDoc 扩展**：运行在 RenderDoc 内置的 Python 3.6 上，负责实际操作 GPU 数据
-- **IPC 通信**：通过 `%TEMP%/renderdoc_mcp_ipc/` 目录下的 JSON 文件交换数据
+- **RenderDoc 扩展**：运行在 qrenderdoc 的 Python 环境（Windows 官方包为 3.6，Linux 为系统 Python）中，负责实际操作 GPU 数据
+- **IPC 通信**：Windows 通过 `%TEMP%/renderdoc_mcp_ipc/`，Linux/macOS 通过 `/tmp/renderdoc_mcp_ipc/` 下的 JSON 文件交换数据
 
 ### 1.3 系统要求
 
@@ -63,7 +63,7 @@ RenderDoc MCP Server 是一个 **MCP（Model Context Protocol）服务器**，�
 | 操作系统      | Windows 10/11, Linux, macOS               |
 | RenderDoc | v1.20+ (推荐 v1.30+)                        |
 | 系统 Python | 3.10+ (用于运行 MCP Server)                   |
-| MCP 客户端   | WorkBuddy / Claude Desktop / 任何 MCP 兼容客户端 |
+| MCP 客户端   | WorkBuddy / Claude Desktop / Cursor / 任何 MCP 兼容客户端 |
 | 磁盘空间      | ~50MB (不含截帧文件)                            |
 
 ---
@@ -139,10 +139,8 @@ cd renderdoc-mcp
 # 2. 安装（开发模式，方便更新）
 pip install -e .
 
-# 验证安装成功
-renderdoc-mcp --help
-# 或
-python -m src.server --help
+# 验证安装成功（能导入模块即可）
+python -c "import src.server; print('src.server OK')"
 ```
 
 如果 `pip install -e .` 报错 `Unable to determine which files to ship inside the wheel`，确保 `pyproject.toml` 包含：
@@ -152,41 +150,43 @@ python -m src.server --help
 packages = ["src"]
 ```
 
+> 注意：上面的 `pip` / `python` 必须与 MCP 客户端配置里 `command` 指向的是同一个 Python 环境。
+
 ### 3.2 安装 RenderDoc 扩展
 
-扩展是一个 Python 文件，需要放到 RenderDoc 的扩展目录中。
+扩展由 `__init__.py` 和 `extension.json` 组成，需要一起放到 qrenderdoc 的扩展目录中。
 
-**Windows 路径：**
-
-```
-C:\Users\<你的用户名>\AppData\Roaming\qrenderdoc\extensions\renderdoc_mcp\__init__.py
-```
-
-**Linux 路径：**
+**Windows 目录：**
 
 ```
-~/.local/share/qrenderdoc/extensions/renderdoc_mcp/__init__.py
+C:\Users\<你的用户名>\AppData\Roaming\qrenderdoc\extensions\renderdoc_mcp\
+```
+
+**Linux 目录：**
+
+```
+~/.local/share/qrenderdoc/extensions/renderdoc_mcp/
 ```
 
 **操作步骤：**
 
 1. 创建扩展目录：
-   
-   ```powershell
-   # Windows
+
+   ```bash
+   # Windows (PowerShell)
    mkdir "$env:APPDATA\qrenderdoc\extensions\renderdoc_mcp"
+
+   # Linux
+   mkdir -p ~/.local/share/qrenderdoc/extensions/renderdoc_mcp
    ```
 
-# Linux
-
-mkdir -p ~/.local/share/qrenderdoc/extensions/renderdoc_mcp
-
-```
-2. 将扩展文件复制到该目录（如果项目中已有，直接复制）
+2. 将 `renderdoc_mcp_bridge/__init__.py` 和 `renderdoc_mcp_bridge/extension.json` 复制到该目录。
 
 3. 重启 RenderDoc
 
 4. 验证：在 RenderDoc 中，菜单 `Tools > RenderDoc MCP > Status`，应显示 "MCP bridge is RUNNING"
+
+> **Linux 注意**：Linux 版 qrenderdoc 使用系统 Python（不是内置 3.6）。扩展的 UI 绑定优先 `PySide2`，缺失时自动回退到 `PyQt5`。PySide2 只支持 Python < 3.11；如果 qrenderdoc 使用 Python 3.12+，请安装 PyQt5（Manjaro/Arch: `sudo pacman -S python-pyqt5`），然后重启 qrenderdoc。没有 Qt 绑定时扩展仍会加载，但不会注册 Tools 菜单和 IPC 轮询器。
 
 ### 3.3 配置 MCP 客户端
 
@@ -236,6 +236,77 @@ mkdir -p ~/.local/share/qrenderdoc/extensions/renderdoc_mcp
 }
 ```
 
+#### Cursor 配置
+
+编辑 `~/.cursor/mcp.json`（Windows: `%USERPROFILE%\.cursor\mcp.json`），在 `mcpServers` 中加入：
+
+```json
+{
+  "mcpServers": {
+    "renderdoc": {
+      "command": "/path/to/python",
+      "args": ["-m", "src.server"],
+      "env": {
+        "PYTHONPATH": "/path/to/renderdoc-mcp"
+      }
+    }
+  }
+}
+```
+
+Linux 示例：
+
+```json
+{
+  "mcpServers": {
+    "renderdoc": {
+      "command": "/home/<user>/.local_software/anaconda/envs/python3_12/bin/python",
+      "args": ["-m", "src.server"],
+      "env": {
+        "PYTHONPATH": "/home/<user>/RenderDocMCP2/renderdoc-mcp"
+      }
+    }
+  }
+}
+```
+
+Windows 示例：
+
+```json
+{
+  "mcpServers": {
+    "renderdoc": {
+      "command": "C:\\Users\\<user>\\miniconda3\\envs\\mcp\\python.exe",
+      "args": ["-m", "src.server"],
+      "env": {
+        "PYTHONPATH": "C:\\Users\\<user>\\RenderDocMCP2\\renderdoc-mcp"
+      }
+    }
+  }
+}
+```
+
+**关键点：**
+
+- **不要依赖 `cwd`。** Cursor 的 MCP 启动器不一定会应用 `cwd`，进程可能在其它工作目录启动，`python -m src.server` 会报 `ModuleNotFoundError: No module named 'src'`。用 `PYTHONPATH` 指向 `renderdoc-mcp` 目录最可靠。
+- `command` 必须是**绝对路径**，且该 Python 环境已安装 `mcp`（`pip install -e .` 或 `pip install "mcp[cli]"`）。
+- 也可以在同一个环境执行 `pip install -e /path/to/renderdoc-mcp`，然后直接用 console script，无需 `PYTHONPATH`：
+
+  ```json
+  {
+    "mcpServers": {
+      "renderdoc": {
+        "command": "/path/to/python/bin/renderdoc-mcp"
+      }
+    }
+  }
+  ```
+
+  Windows 下脚本路径通常是 `<venv>\\Scripts\\renderdoc-mcp.exe`。
+
+- 修改 `mcp.json` 后，在 Cursor 的 MCP 面板里 reload/刷新 `renderdoc`；如果没生效，重启 Cursor。
+- Server 启动时出现 `RenderDoc bridge: NOT responding` 是正常的，只要 qrenderdoc 尚未启动或尚未加载截帧。启动 qrenderdoc、加载截帧，并确认 `Tools > RenderDoc MCP > Status` 为 RUNNING 即可。
+
 ### 3.4 完整启动流程
 
 每次使用前需要按照以下顺序启动：
@@ -248,12 +319,12 @@ mkdir -p ~/.local/share/qrenderdoc/extensions/renderdoc_mcp
     ↓
 步骤 3：确认扩展运行 (Tools > RenderDoc MCP > Status → "RUNNING")
     ↓
-步骤 4：启动/重启 MCP 客户端 (WorkBuddy / Claude Desktop)
+步骤 4：启动/重启 MCP 客户端 (WorkBuddy / Claude Desktop / Cursor)
     ↓
 步骤 5：在 AI 对话中使用 RenderDoc 工具
 
 方式二（自动启动 🆕）：
-步骤 1：启动 MCP 客户端 (WorkBuddy / Claude Desktop)
+步骤 1：启动 MCP 客户端 (WorkBuddy / Claude Desktop / Cursor)
     ↓
 步骤 2：在 AI 对话中输入 "打开截帧 C:\path\to\capture.rdc"
     ↓

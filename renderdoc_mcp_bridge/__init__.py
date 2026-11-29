@@ -4,7 +4,8 @@ RenderDoc MCP Extension — File IPC bridge for external MCP server.
 Architecture:
     [AI / WorkBuddy] <-stdio-> [External MCP Server] <-file IPC-> [This Extension inside RenderDoc]
 
-This extension runs inside RenderDoc's Python 3.6 environment.
+This extension runs inside RenderDoc's Python environment (the official
+Windows builds bundle Python 3.6, Linux builds use the system Python).
 It polls for request.json, executes commands via pyrenderdoc API,
 and writes response.json.
 
@@ -22,10 +23,18 @@ import renderdoc as rd
 
 try:
     import qrenderdoc as qrd
-    from PySide2 import QtCore
+    try:
+        from PySide2 import QtCore
+        UI_BINDING = "PySide2"
+    except ImportError:
+        # Linux builds often have PyQt5 (Qt5) but no PySide2. PySide2 only
+        # supports Python < 3.11, so fall back to PyQt5's Qt5 bindings.
+        from PyQt5 import QtCore
+        UI_BINDING = "PyQt5"
     HAS_UI = True
 except ImportError:
     HAS_UI = False
+    UI_BINDING = None
 
 # ---- IPC paths ----
 IPC_DIR = os.path.join(tempfile.gettempdir(), "renderdoc_mcp_ipc")
@@ -150,6 +159,139 @@ def _ping(params):
     return {"status": "ok", "server": "renderdoc_mcp", "ipc_dir": IPC_DIR}
 
 
+_API_NAMES = {
+    rd.GraphicsAPI.D3D11: "D3D11",
+    rd.GraphicsAPI.D3D12: "D3D12",
+    rd.GraphicsAPI.OpenGL: "OpenGL",
+    rd.GraphicsAPI.Vulkan: "Vulkan",
+}
+
+
+def _api_name(api):
+    """Return a readable GraphicsAPI name instead of the raw enum value."""
+    try:
+        return _API_NAMES.get(api, str(api))
+    except Exception:
+        return str(api)
+
+
+_STAGE_MAP = {
+    "vertex": rd.ShaderStage.Vertex,
+    "fragment": rd.ShaderStage.Fragment,
+    "pixel": rd.ShaderStage.Pixel,
+    "geometry": rd.ShaderStage.Geometry,
+    "compute": rd.ShaderStage.Compute,
+    "hull": rd.ShaderStage.Hull,
+    "domain": rd.ShaderStage.Domain,
+    "tess_ctrl": rd.ShaderStage.Hull,
+    "tess_eval": rd.ShaderStage.Domain,
+}
+
+
+def _shader_stage(stage_name):
+    return _STAGE_MAP.get(str(stage_name).lower())
+
+
+def _encoding_name(enc):
+    for name in ("GLSL", "HLSL", "SPIRV", "OpenGLSPIRV", "DXBC", "DXIL",
+                 "SPIRVAsm", "OpenGLSPIRVAsm", "Slang"):
+        try:
+            if getattr(rd.ShaderEncoding, name) == enc:
+                return name
+        except Exception:
+            pass
+    return str(enc)
+
+
+def _supported_encodings(ctrl):
+    result = []
+    try:
+        for enc in ctrl.GetTargetShaderEncodings():
+            result.append({"name": _encoding_name(enc), "value": int(enc)})
+    except Exception:
+        pass
+    return result
+
+
+def _pick_encoding(ctrl, requested, shader_info):
+    """Resolve a requested encoding name, or infer one from the shader."""
+    if requested:
+        key = str(requested).strip()
+        for name in ("GLSL", "HLSL", "SPIRV", "OpenGLSPIRV", "DXBC", "DXIL",
+                     "SPIRVAsm", "OpenGLSPIRVAsm", "Slang"):
+            if key.lower() == name.lower():
+                return getattr(rd.ShaderEncoding, name), None
+        try:
+            return rd.ShaderEncoding(int(key)), None
+        except Exception:
+            return None, "Unsupported encoding '%s'" % requested
+
+    # Prefer the encoding recorded in the shader's debug info, matching
+    # qrenderdoc's own shader editor behavior.
+    try:
+        enc = shader_info.debugInfo.encoding
+        if int(enc) != int(rd.ShaderEncoding.Unknown):
+            return enc, None
+    except Exception:
+        pass
+
+    supported = []
+    try:
+        supported = list(ctrl.GetTargetShaderEncodings())
+    except Exception:
+        pass
+    for name in ("GLSL", "HLSL", "OpenGLSPIRV", "SPIRV"):
+        try:
+            enc = getattr(rd.ShaderEncoding, name)
+        except Exception:
+            continue
+        if enc in supported:
+            return enc, None
+    if supported:
+        return supported[0], None
+    return rd.ShaderEncoding.GLSL, None
+
+
+def _frame_stats_dict(fi):
+    """Return readable draw/dispatch statistics from a FrameDescription.
+
+    RenderDoc's FrameStatistics.draws is a DrawcallStats struct (with a
+    ``calls`` field) and FrameStatistics.recorded is a bool. Older versions
+    exposed different field layouts, so handle both shapes defensively.
+    """
+    result = {}
+    stats = getattr(fi, "stats", None)
+    if stats is None:
+        result["statsRecorded"] = False
+        result["stats_note"] = "Frame statistics not available"
+        return result
+
+    recorded = getattr(stats, "recorded", True)
+    result["statsRecorded"] = bool(recorded)
+    if not recorded:
+        result["stats_note"] = "Frame statistics not recorded in this capture"
+        return result
+
+    draws = getattr(stats, "draws", None)
+    if draws is not None:
+        if hasattr(draws, "calls"):
+            result["draws"] = int(draws.calls)
+            result["instancedDraws"] = int(getattr(draws, "instanced", 0))
+            result["indirectDraws"] = int(getattr(draws, "indirect", 0))
+        else:
+            result["draws"] = int(draws)
+
+    dispatches = getattr(stats, "dispatches", None)
+    if dispatches is not None:
+        if hasattr(dispatches, "calls"):
+            result["dispatches"] = int(dispatches.calls)
+            result["indirectDispatches"] = int(getattr(dispatches, "indirect", 0))
+        else:
+            result["dispatches"] = int(dispatches)
+
+    return result
+
+
 def _get_capture_status(params):
     """Check if capture is loaded."""
     if not _ctx.IsCaptureLoaded():
@@ -160,52 +302,71 @@ def _get_capture_status(params):
         fi = ctrl.GetFrameInfo()
         result = {
             "loaded": True,
-            "api": str(props.pipelineType),
-            "renderer": str(props.localRenderer),
+            "api": _api_name(props.pipelineType),
+            "renderer": _api_name(props.localRenderer),
             "frameNumber": fi.frameNumber,
         }
-        # Stats structure varies by RenderDoc version
-        try:
-            result["draws"] = fi.stats.recorded.draws
-            result["dispatches"] = fi.stats.recorded.dispatches
-            result["calls"] = fi.stats.recorded.calls
-        except AttributeError:
-            try:
-                result["draws"] = fi.stats.draws
-                result["dispatches"] = fi.stats.dispatches
-                result["calls"] = fi.stats.calls
-            except AttributeError:
-                result["stats_note"] = "Stats not available in this RenderDoc version"
+        result.update(_frame_stats_dict(fi))
         return result
     return _replay(_do)
 
 
+def _flatten_actions(actions, depth=0):
+    """Flatten RenderDoc actions into a list of dicts."""
+    result = []
+    for a in actions:
+        entry = {
+            "eventId": a.eventId,
+            "name": a.customName if a.customName else "Action %d" % a.actionId,
+            "flags": int(a.flags),
+            "numIndices": a.numIndices,
+            "numInstances": a.numInstances,
+            "depth": depth,
+        }
+        if a.outputs:
+            entry["outputs"] = [int(o) for o in a.outputs if int(o) != 0]
+        result.append(entry)
+        if a.children:
+            result.extend(_flatten_actions(a.children, depth + 1))
+    return result
+
+
+def _action_counts(actions):
+    """Count draw/dispatch/clear/present actions from flattened action dicts."""
+    draws = dispatches = clears = presents = 0
+    dispatch_flags = int(rd.ActionFlags.Dispatch)
+    for name in ("MeshDispatch", "DispatchRay"):
+        dispatch_flags |= int(getattr(rd.ActionFlags, name, 0))
+
+    for action in actions:
+        flags = action.get("flags", 0)
+        if flags & int(rd.ActionFlags.Drawcall):
+            draws += 1
+        if flags & dispatch_flags:
+            dispatches += 1
+        if flags & int(rd.ActionFlags.Clear):
+            clears += 1
+        if flags & int(rd.ActionFlags.Present):
+            presents += 1
+
+    return {
+        "actionCount": len(actions),
+        "draws": draws,
+        "dispatches": dispatches,
+        "clears": clears,
+        "presents": presents,
+    }
+
+
 def _get_draw_calls(params):
     """Get all draw calls."""
-    def _flatten(actions, depth=0):
-        result = []
-        for a in actions:
-            entry = {
-                "eventId": a.eventId,
-                "name": a.customName if a.customName else "Action %d" % a.actionId,
-                "flags": int(a.flags),
-                "numIndices": a.numIndices,
-                "numInstances": a.numInstances,
-                "depth": depth,
-            }
-            if a.outputs:
-                entry["outputs"] = [int(o) for o in a.outputs if int(o) != 0]
-            result.append(entry)
-            if a.children:
-                result.extend(_flatten(a.children, depth + 1))
-        return result
 
     marker_filter = params.get("marker_filter", "")
     event_min = params.get("event_id_min", 0)
     event_max = params.get("event_id_max", 0)
 
     def _do(ctrl):
-        all_actions = _flatten(ctrl.GetRootActions())
+        all_actions = _flatten_actions(ctrl.GetRootActions())
         filtered = all_actions
         if marker_filter:
             filtered = [a for a in filtered if marker_filter.lower() in a["name"].lower()]
@@ -317,11 +478,46 @@ def _get_pipeline_state(params):
         targets = ps.GetOutputTargets()
         depth = ps.GetDepthTarget()
 
-        return {
+        result = {
             "shaders": stages,
             "renderTargets": [int(t.resource) for t in targets if int(t.resource) != 0],
             "depthTarget": int(depth.resource) if depth and int(depth.resource) != 0 else None,
         }
+
+        try:
+            vbuffers = ps.GetVBuffers()
+            result["vertexBuffers"] = [
+                {
+                    "slot": i,
+                    "id": str(int(vb.resourceId)),
+                    "offset": int(vb.byteOffset),
+                    "stride": int(vb.byteStride),
+                    "size": int(vb.byteSize),
+                }
+                for i, vb in enumerate(vbuffers)
+                if int(vb.resourceId) != 0
+            ]
+        except Exception as e:
+            result["vertexBuffersError"] = str(e)
+
+        try:
+            vinputs = ps.GetVertexInputs()
+            result["vertexInputs"] = [
+                {
+                    "name": getattr(vi, "name", ""),
+                    "vertexBuffer": int(getattr(vi, "vertexBuffer", 0)),
+                    "byteOffset": int(getattr(vi, "byteOffset", 0)),
+                    "perInstance": bool(getattr(vi, "perInstance", False)),
+                    "instanceRate": int(getattr(vi, "instanceRate", 0)),
+                    "format": _fmt_str(getattr(vi, "format", None)),
+                    "used": bool(getattr(vi, "used", True)),
+                }
+                for vi in vinputs
+            ]
+        except Exception as e:
+            result["vertexInputsError"] = str(e)
+
+        return result
 
     return _replay(_do)
 
@@ -490,9 +686,32 @@ def _get_shader_info(params):
 
 
 def _fmt_str(fmt):
-    """Safely convert ResourceFormat to string."""
-    if hasattr(fmt, 'name'):
-        return fmt.name
+    """Convert ResourceFormat to a readable format name.
+
+    RenderDoc's ResourceFormat exposes a Name() method; it does not expose a
+    plain ``name`` attribute. Older bindings may differ, so try both.
+    """
+    if fmt is None:
+        return "Unknown"
+
+    try:
+        name_fn = getattr(fmt, "Name", None)
+        if callable(name_fn):
+            name = name_fn()
+            if name:
+                return str(name)
+    except Exception:
+        pass
+
+    try:
+        name = getattr(fmt, "name", None)
+        if callable(name):
+            name = name()
+        if name:
+            return str(name)
+    except Exception:
+        pass
+
     return str(fmt)
 
 
@@ -508,7 +727,7 @@ def _get_textures(params):
         for t in ctrl.GetTextures():
             rid = int(t.resourceId)
             entry = {
-                "id": rid,
+                "id": str(rid),
                 "name": name_lookup.get(rid, ""),
                 "w": t.width, "h": t.height,
                 "fmt": _fmt_str(t.format),
@@ -986,8 +1205,27 @@ def _infer_role(var_name, tex_name, tex_format):
 
 
 def _get_frame_summary(params):
-    """Get frame summary stats."""
-    return _get_capture_status(params)
+    """Get frame summary stats.
+
+    If the capture did not record FrameStatistics (RenderDoc only records
+    them for some APIs, e.g. D3D11), fall back to counting actions so the
+    summary is still useful for OpenGL/GLES captures.
+    """
+    result = _get_capture_status(params)
+    if not isinstance(result, dict) or not result.get("loaded"):
+        return result
+    if result.get("statsRecorded", False):
+        return result
+
+    def _do(ctrl):
+        counts = _action_counts(_flatten_actions(ctrl.GetRootActions()))
+        counts["countsNote"] = (
+            "Computed from the action list; this API does not record frame statistics."
+        )
+        return counts
+
+    result.update(_replay(_do))
+    return result
 
 
 def _get_draw_call_details(params):
@@ -1034,7 +1272,7 @@ def _get_texture_info(params):
         for t in ctrl.GetTextures():
             if int(t.resourceId) == int(resource_id):
                 return {
-                    "id": int(t.resourceId), "name": name_lookup.get(int(t.resourceId), ""),
+                    "id": str(int(t.resourceId)), "name": name_lookup.get(int(t.resourceId), ""),
                     "w": t.width, "h": t.height, "d": t.depth,
                     "fmt": _fmt_str(t.format), "mips": t.mips,
                     "array": t.arraysize, "size": t.byteSize,
@@ -1151,6 +1389,58 @@ def _pixel_history(params):
     return _replay(_do)
 
 
+def _shader_trace_dict(ctrl, trace, extra):
+    """Convert a ShaderDebugTrace to a JSON-friendly dict.
+
+    RenderDoc's ShaderDebugState no longer exposes ``sourceVars``. The trace
+    itself holds the initial inputs and constant buffers (uniforms), while
+    each state's ``changes`` list holds variable before/after values.
+    """
+    result = dict(extra)
+    try:
+        result["stage"] = str(trace.stage)
+    except Exception:
+        pass
+
+    for key in ("inputs", "constantBlocks", "readOnlyResources", "readWriteResources", "samplers"):
+        try:
+            vars_ = getattr(trace, key, None)
+            if vars_ is not None:
+                result[key] = [_var_dict(v) for v in vars_]
+        except Exception:
+            pass
+
+    states = []
+    try:
+        batch = ctrl.ContinueDebug(trace.debugger)
+        while batch:
+            for s in batch:
+                step = {
+                    "step": getattr(s, "stepIndex", len(states)),
+                    "instruction": getattr(s, "nextInstruction", 0),
+                }
+                changes = getattr(s, "changes", None)
+                if changes:
+                    step["changes"] = [
+                        {"before": _var_dict(c.before), "after": _var_dict(c.after)}
+                        for c in changes[:10]
+                    ]
+                # Compatibility with older RenderDoc versions
+                source_vars = getattr(s, "sourceVars", None)
+                if source_vars:
+                    step["vars"] = [
+                        {"name": v.name, "val": str(v.value)} for v in source_vars[:10]
+                    ]
+                states.append(step)
+            batch = ctrl.ContinueDebug(trace.debugger)
+    finally:
+        ctrl.FreeTrace(trace)
+
+    result["steps"] = len(states)
+    result["trace"] = states[:50]
+    return result
+
+
 def _debug_pixel(params):
     """Debug pixel shader execution."""
     x = params.get("x", 0)
@@ -1163,17 +1453,7 @@ def _debug_pixel(params):
         trace = ctrl.DebugPixel(x, y, inputs)
         if not trace or not trace.debugger:
             return {"error": "No debug trace for this pixel"}
-        states = []
-        batch = ctrl.ContinueDebug(trace.debugger)
-        while batch:
-            for s in batch:
-                step = {"step": s.stepIndex}
-                if s.sourceVars:
-                    step["vars"] = [{"name": v.name, "val": str(v.value)} for v in s.sourceVars[:10]]
-                states.append(step)
-            batch = ctrl.ContinueDebug(trace.debugger)
-        ctrl.FreeTrace(trace)
-        return {"x": x, "y": y, "steps": len(states), "trace": states[:50]}
+        return _shader_trace_dict(ctrl, trace, {"x": x, "y": y})
 
     return _replay(_do)
 
@@ -1187,17 +1467,10 @@ def _debug_vertex(params):
         trace = ctrl.DebugVertex(vertex_id, instance_id, 0, 0)
         if not trace or not trace.debugger:
             return {"error": "No debug trace for this vertex"}
-        states = []
-        batch = ctrl.ContinueDebug(trace.debugger)
-        while batch:
-            for s in batch:
-                step = {"step": s.stepIndex}
-                if s.sourceVars:
-                    step["vars"] = [{"name": v.name, "val": str(v.value)} for v in s.sourceVars[:10]]
-                states.append(step)
-            batch = ctrl.ContinueDebug(trace.debugger)
-        ctrl.FreeTrace(trace)
-        return {"vertexId": vertex_id, "steps": len(states), "trace": states[:50]}
+        return _shader_trace_dict(ctrl, trace, {
+            "vertexId": vertex_id,
+            "instanceId": instance_id,
+        })
 
     return _replay(_do)
 
@@ -1367,6 +1640,151 @@ def _reverse_shader(params):
 
     # Reuse get_shader_info which already does full reverse
     return _get_shader_info({"event_id": event_id, "stage": stage_name})
+
+
+# ---- Shader replacement (edited shader debugging) ----
+_shader_replacements = {}
+
+
+def _replace_shader(params):
+    """Build an edited shader and replace the original for subsequent replay/debug."""
+    event_id = params.get("event_id")
+    stage_name = params.get("stage", "fragment")
+    source = params.get("source")
+    entry = params.get("entry_point", "main") or "main"
+    requested_encoding = params.get("encoding", "")
+
+    if event_id is None:
+        raise ValueError("event_id required")
+    if source is None:
+        raise ValueError("source required")
+
+    stage = _shader_stage(stage_name)
+    if stage is None:
+        return {
+            "error": "Unknown shader stage '%s'" % stage_name,
+            "supportedStages": sorted(_STAGE_MAP.keys()),
+        }
+
+    def _do(ctrl):
+        ctrl.SetFrameEvent(int(event_id), True)
+        ps = ctrl.GetPipelineState()
+        sid = ps.GetShader(stage)
+        if not sid or int(sid) == 0:
+            return {"error": "No shader at stage '%s'" % stage_name}
+
+        pid = _get_pipeline_obj(ps, ctrl)
+        entries = ctrl.GetShaderEntryPoints(sid)
+        shader_info = ctrl.GetShader(pid, sid, entries[0]) if entries else None
+
+        encoding, enc_err = _pick_encoding(ctrl, requested_encoding, shader_info)
+        supported = _supported_encodings(ctrl)
+        if encoding is None:
+            return {
+                "error": enc_err or "Could not determine shader encoding",
+                "encoding": None,
+                "supportedEncodings": supported,
+                "stage": stage_name,
+            }
+
+        flags = rd.ShaderCompileFlags()
+        try:
+            if shader_info is not None:
+                flags = shader_info.debugInfo.compileFlags
+        except Exception:
+            pass
+
+        try:
+            source_bytes = source.encode("utf-8") if isinstance(source, str) else bytes(source)
+        except Exception:
+            source_bytes = source
+
+        try:
+            new_id, errors = ctrl.BuildTargetShader(entry, encoding, source_bytes, flags, stage)
+        except Exception as e:
+            return {
+                "error": "BuildTargetShader failed: %s" % str(e),
+                "encoding": _encoding_name(encoding),
+                "supportedEncodings": supported,
+                "stage": stage_name,
+            }
+
+        if int(new_id) == 0:
+            return {
+                "error": "Shader compilation failed",
+                "errors": errors,
+                "encoding": _encoding_name(encoding),
+                "entryPoint": entry,
+                "stage": stage_name,
+                "supportedEncodings": supported,
+            }
+
+        ctrl.ReplaceResource(sid, new_id)
+        try:
+            ctrl.ClearReplayCache()
+        except Exception:
+            pass
+        # Keep the replay at the edited event after clearing caches.
+        ctrl.SetFrameEvent(int(event_id), True)
+
+        _shader_replacements[(int(event_id), int(stage))] = {
+            "original": sid,
+            "new": new_id,
+            "encoding": encoding,
+            "entry": entry,
+            "stage": stage_name,
+        }
+
+        return {
+            "replaced": True,
+            "originalShaderId": str(int(sid)),
+            "newShaderId": str(int(new_id)),
+            "encoding": _encoding_name(encoding),
+            "entryPoint": entry,
+            "stage": stage_name,
+            "errors": errors,
+            "supportedEncodings": supported,
+        }
+
+    return _replay(_do)
+
+
+def _revert_shader(params):
+    """Revert a previously applied shader replacement."""
+    event_id = params.get("event_id")
+    stage_name = params.get("stage", "fragment")
+    if event_id is None:
+        raise ValueError("event_id required")
+
+    stage = _shader_stage(stage_name)
+    if stage is None:
+        return {
+            "error": "Unknown shader stage '%s'" % stage_name,
+            "supportedStages": sorted(_STAGE_MAP.keys()),
+        }
+
+    def _do(ctrl):
+        ctrl.SetFrameEvent(int(event_id), True)
+        key = (int(event_id), int(stage))
+        record = _shader_replacements.pop(key, None)
+        sid = record["original"] if record else ctrl.GetPipelineState().GetShader(stage)
+        if not sid or int(sid) == 0:
+            return {"error": "No shader at stage '%s'" % stage_name}
+
+        ctrl.RemoveReplacement(sid)
+        try:
+            ctrl.ClearReplayCache()
+        except Exception:
+            pass
+        ctrl.SetFrameEvent(int(event_id), True)
+
+        return {
+            "reverted": True,
+            "originalShaderId": str(int(sid)),
+            "stage": stage_name,
+        }
+
+    return _replay(_do)
 
 
 def _analyze_lighting(params):
@@ -3366,6 +3784,8 @@ METHODS = {
     "open_capture": _open_capture,
     "get_bound_textures": _get_bound_textures,
     "reverse_shader": _reverse_shader,
+    "replace_shader": _replace_shader,
+    "revert_shader": _revert_shader,
     "export_drawcall": _export_drawcall,
     "export_to_unity": _export_to_unity,
     "debug_vulkan_bindings": _debug_vulkan_bindings,
@@ -3393,7 +3813,7 @@ def register(version, ctx):
         except Exception as e:
             print("[RD-MCP] Menu error: %s" % str(e))
 
-    print("[RD-MCP] Loaded (RenderDoc %s)" % version)
+    print("[RD-MCP] Loaded (RenderDoc %s, UI=%s)" % (version, UI_BINDING or "headless"))
     print("[RD-MCP] IPC: %s" % IPC_DIR)
 
 
@@ -3402,6 +3822,7 @@ def unregister():
     if _poller:
         _poller.stop()
         _poller = None
+    _shader_replacements.clear()
     print("[RD-MCP] Unloaded")
 
 
